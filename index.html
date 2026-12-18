@@ -892,7 +892,7 @@ const SUPABASE_URL = 'https://ppjfqwfhyneesaaoktxy.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_g4V_0jCwL4XE-qj5nBeyZA_lkyqGfHP';
 const GIPHY_API_KEY = 'NaBkjT7EdHosq7xLkRsGBRCGpT8ZrD0n';
 const GOOGLE_FONTS_API_KEY = 'AIzaSyC29kIY4y046mXV1kCI7byX_dB1LO9AYPE';
-const VAPID_PUBLIC_KEY = 'BCpAIfcD9vxy-hdwqRgWTqdoVLh1Zx7c4n4v_6ck5hW3_Ps3a9fsT6o5p3o8yRfCiecJPMSMJsyZXbPwB5kNJ6o';
+const VAPID_PUBLIC_KEY = 'PASTE_YOUR_NEW_VAPID_PUBLIC_KEY_HERE'; // public key ONLY (87 chars, starts with B). Never put the private key here.
 
 const COMMENTS_TABLE = 'comments';
 const STORAGE_BUCKET = 'uploads';  
@@ -1477,6 +1477,7 @@ const AUTH_DOMAIN = 'a-rea.local';
 window.adminRole = null;
 window.adminUser = null;
 window.authName = null;
+window.authUserId = null;
 const userToEmail = u => u.trim().toLowerCase() + '@' + AUTH_DOMAIN;
 const validUsername = u => /^[a-zA-Z0-9._-]{2,24}$/.test(u);
 
@@ -1503,6 +1504,7 @@ function updateAuthUI() {
 
 async function applySession(session) {
   if (session && session.user) {
+    window.authUserId = session.user.id;
     try {
       await sb.rpc('ensure_profile');
     } catch (e) {
@@ -1540,6 +1542,7 @@ async function applySession(session) {
     window.adminUser = window.authName;
     window.adminRole = (row && row.role) || (window.authName.toLowerCase() === 'aqeel' ? 'super' : 'user');
   } else {
+    window.authUserId = null;
     window.authName = null;
     window.adminUser = null;
     window.adminRole = null;
@@ -2105,6 +2108,7 @@ window.loadComments = async function() {
   const ordered = [...data.filter(c => c.pinned), ...data.filter(c => !c.pinned)];
 
   const currentUsername = (window.authName || '').trim().toLowerCase();
+  const currentUuid = window.authUserId ? String(window.authUserId) : '';
 
   container.innerHTML = ordered.map(c => {
     const dateStr = c.created_at
@@ -2113,14 +2117,16 @@ window.loadComments = async function() {
 
     const authorName = capitalizeAccountName(c.name || 'Anonymous');
     const isAuthor = currentUsername && authorName.toLowerCase() === currentUsername;
-    const canModify = window.isAdmin() || isAuthor;
+    const isOwnerUuid = Boolean(currentUuid && c.uuid && String(c.uuid) === currentUuid);
+    const canModify = window.isAdmin() || isAuthor || isOwnerUuid;
+    const canDelete = window.isAdmin() || isOwnerUuid;
 
     const actionBtns = `
       <div style="display:flex;align-items:center;gap:8px;">
         <button type="button" onclick="replyToMessage('${c.id}', '${esc(authorName)}', '${esc(c.text || '')}')" style="background:rgba(0,122,255,0.15);border:1px solid var(--accent);color:var(--accent);border-radius:10px;padding:4px 10px;font-size:12px;font-weight:700;cursor:pointer;">Reply</button>
         ${canModify ? `<button type="button" onclick="editComment('${c.id}')" style="background:rgba(255,204,0,0.15);border:1px solid #FFCC00;color:#FFCC00;border-radius:10px;padding:4px 10px;font-size:12px;font-weight:700;cursor:pointer;">Edit</button>` : ''}
         ${window.isAdmin() ? `<button type="button" onclick="togglePin('${c.id}')" style="background:rgba(255,215,0,0.15);border:1px solid gold;color:gold;border-radius:10px;padding:4px 10px;font-size:12px;font-weight:700;cursor:pointer;">${c.pinned ? 'Unpin' : '📌 Pin'}</button>` : ''}
-        ${window.isAdmin() ? `<button type="button" onclick="deleteComment('${c.id}')" style="background:rgba(255,59,48,0.15);border:1px solid #FF3B30;color:#FF3B30;border-radius:10px;padding:4px 10px;font-size:12px;font-weight:700;cursor:pointer;">Delete</button>` : ''}
+        ${canDelete ? `<button type="button" onclick="deleteComment('${c.id}')" style="background:rgba(255,59,48,0.15);border:1px solid #FF3B30;color:#FF3B30;border-radius:10px;padding:4px 10px;font-size:12px;font-weight:700;cursor:pointer;">Delete</button>` : ''}
       </div>
     `;
 
@@ -2255,7 +2261,8 @@ async function postComment() {
     name: name,
     text: text,
     image_url: attachmentUrl || null,
-    pfp_url: pfp || null
+    pfp_url: pfp || null,
+    uuid: window.authUserId || null
   }]);
 
   btn.disabled = false;
@@ -2279,10 +2286,12 @@ async function postComment() {
 }
 
 window.deleteComment = async function(id) {
-  if (!window.isAdmin() || !sb) return;
+  if (!sb) return;
+  const c = (window._commentsCache || {})[String(id)] || {};
+  const isOwnerUuid = Boolean(window.authUserId && c.uuid && String(c.uuid) === String(window.authUserId));
+  if (!window.isAdmin() && !isOwnerUuid) return;
   if (!confirm("Delete this comment and its attached file?")) return;
 
-  const c = (window._commentsCache || {})[String(id)] || {};
   const imageUrl = c.image_url || '';
 
   const { data: deleted, error } = await sb.from(COMMENTS_TABLE).delete().eq('id', id).select();
