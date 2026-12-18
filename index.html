@@ -776,6 +776,14 @@ body.no-bg #glassCanvas { display:none !important; }
     </div>
 
     <div class="toggle-row">
+      <div style="display:flex;flex-direction:column;gap:4px;">
+        <span class="toggle-label">Notify on every new community message</span>
+        <small style="opacity:0.65;font-weight:500;">Off = only mentions, replies, reactions &amp; news</small>
+      </div>
+      <input type="checkbox" id="notifyAllToggle" onchange="toggleNotifyAll(this.checked)">
+    </div>
+
+    <div class="toggle-row">
       <span class="toggle-label">App Font Family</span>
       <select id="fontSelect" class="setting-select" onchange="updateFontFamilySetting(this.value)">
         <option value="imported">Inter / Jakarta</option>
@@ -884,7 +892,7 @@ const SUPABASE_URL = 'https://ppjfqwfhyneesaaoktxy.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_g4V_0jCwL4XE-qj5nBeyZA_lkyqGfHP';
 const GIPHY_API_KEY = 'NaBkjT7EdHosq7xLkRsGBRCGpT8ZrD0n';
 const GOOGLE_FONTS_API_KEY = 'AIzaSyC29kIY4y046mXV1kCI7byX_dB1LO9AYPE';
-const VAPID_PUBLIC_KEY = 'BEwZCYlyiH03dIf_QPmynQQEe3gEOFMDAHDs7-vRRMmwWEk1_4j2rIewlS9z1PZ--ExHaDI-B23DRrOaRuIHP_E';
+const VAPID_PUBLIC_KEY = 'BCpAIfcD9vxy-hdwqRgWTqdoVLh1Zx7c4n4v_6ck5hW3_Ps3a9fsT6o5p3o8yRfCiecJPMSMJsyZXbPwB5kNJ6o';
 
 const COMMENTS_TABLE = 'comments';
 const STORAGE_BUCKET = 'uploads';  
@@ -901,7 +909,7 @@ function capitalizeAccountName(name) {
 }
 
 // ═══════════════════════════════════════════════
-//  WEB PUSH SUBSCRIPTION (CHROME, EDGE & SAFARI PWA)
+//  WEB PUSH SUBSCRIPTION (CHROME, EDGE, FIREFOX & iOS/iPadOS HOME-SCREEN PWA)
 // ═══════════════════════════════════════════════
 function urlBase64ToUint8Array(base64String) {
   const padding = '='.repeat((4 - base64String.length % 4) % 4);
@@ -914,75 +922,130 @@ function urlBase64ToUint8Array(base64String) {
   return outputArray;
 }
 
-async function registerServiceWorker() {
-  if (!('serviceWorker' in navigator)) return null;
-  try {
-    return await navigator.serviceWorker.register('./sw.js');
-  } catch (e) {
-    console.error('SW registration failed:', e);
-    return null;
+function isValidVapidPublicKey(k) {
+  // A VAPID public key is 65 bytes -> 87 URL-safe base64 chars, starting with "B"
+  return typeof k === 'string' && /^B[A-Za-z0-9_-]{86}$/.test(k.trim());
+}
+
+function isIOSDevice() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+function isStandalonePWA() {
+  return window.navigator.standalone === true || window.matchMedia('(display-mode: standalone)').matches;
+}
+
+let _swRegPromise = null;
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return Promise.resolve(null);
+  if (!_swRegPromise) {
+    _swRegPromise = navigator.serviceWorker.register('./sw.js')
+      .then(() => navigator.serviceWorker.ready)
+      .catch(e => { console.error('SW registration failed:', e); _swRegPromise = null; return null; });
+  }
+  return _swRegPromise;
+}
+
+function setPushStatus(text, enabled) {
+  const statusEl = document.getElementById('pushStatusLabel');
+  const btnEl = document.getElementById('enablePushBtn');
+  if (statusEl) statusEl.innerText = text;
+  if (btnEl && enabled !== undefined) {
+    btnEl.innerText = enabled ? 'Enabled ✓' : 'Enable';
+    btnEl.style.background = enabled ? '#34C759' : '';
   }
 }
 
-async function enableWebPush(interactive = false) {
-  const statusEl = document.getElementById('pushStatusLabel');
-  const btnEl = document.getElementById('enablePushBtn');
+function sameKey(buf, u8) {
+  if (!buf) return false;
+  const a = new Uint8Array(buf);
+  if (a.length !== u8.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== u8[i]) return false;
+  return true;
+}
 
-  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-    if (statusEl) statusEl.innerText = 'Not supported in this browser (On iPad, Share → Add to Home Screen first)';
-    if (interactive) alert('Push notifications require Chrome/Edge/Firefox or Safari added to your Home Screen.');
+// interactive = true only when called from a tap (iOS requires a user gesture for the permission prompt)
+async function enableWebPush(interactive = false) {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    if (isIOSDevice() && !isStandalonePWA()) {
+      setPushStatus('iPhone/iPad: tap Share → "Add to Home Screen", then open a-REA from the Home Screen icon and tap Enable.', false);
+      if (interactive) alert('On iPhone/iPad, notifications only work from the Home Screen app.\n\n1. Tap the Share button in Safari\n2. Tap "Add to Home Screen"\n3. Open a-REA from the new Home Screen icon\n4. Settings → Enable');
+    } else {
+      setPushStatus('Push is not supported in this browser (needs iOS/iPadOS 16.4+ for iPhone/iPad).', false);
+      if (interactive) alert('Push notifications are not supported here. On iPhone/iPad you need iOS/iPadOS 16.4+ and the app added to your Home Screen.');
+    }
     return;
   }
 
   try {
     const reg = await registerServiceWorker();
-    if (!reg) return;
+    if (!reg) { setPushStatus('Service worker failed to start', false); return; }
 
     let permission = Notification.permission;
     if (permission === 'default' && interactive) {
       permission = await Notification.requestPermission();
     }
-
     if (permission !== 'granted') {
-      if (statusEl) statusEl.innerText = permission === 'denied' ? 'Blocked in browser site settings' : 'Tap Enable to allow background alerts';
+      setPushStatus(permission === 'denied'
+        ? 'Blocked — enable notifications for a-REA in your device/browser settings'
+        : 'Tap Enable to allow background alerts', false);
       return;
     }
 
-    if (!VAPID_PUBLIC_KEY || VAPID_PUBLIC_KEY === 'YOUR_VAPID_PUBLIC_KEY_HERE') {
-      if (statusEl) statusEl.innerText = 'Permission granted — add VAPID_PUBLIC_KEY in index.html';
+    if (!isValidVapidPublicKey(VAPID_PUBLIC_KEY)) {
+      setPushStatus('Notifications allowed, but the VAPID public key in index.html is missing/invalid (should be 87 characters starting with B)', false);
+      if (interactive) alert('The VAPID_PUBLIC_KEY in index.html is missing or malformed. Generate a new pair and paste ONLY the public key (87 characters, starts with "B", no spaces or quotes).');
       return;
     }
 
+    const keyBytes = urlBase64ToUint8Array(VAPID_PUBLIC_KEY.trim());
     let sub = await reg.pushManager.getSubscription();
+
+    // If the key was changed, an old subscription (made with the old key) silently stops working. Replace it.
+    if (sub && !sameKey(sub.options && sub.options.applicationServerKey, keyBytes)) {
+      const oldEndpoint = sub.endpoint;
+      await sub.unsubscribe();
+      if (sb) { try { await sb.from('push_subscriptions').delete().eq('endpoint', oldEndpoint); } catch (e) {} }
+      sub = null;
+    }
     if (!sub) {
-      sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
-      });
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes });
     }
 
     const subJson = sub.toJSON();
     const uname = getActiveAccountUsername() || 'Anonymous';
 
     if (sb && subJson && subJson.endpoint) {
-      await sb.from('push_subscriptions').upsert([{
+      const { error } = await sb.from('push_subscriptions').upsert([{
         endpoint: subJson.endpoint,
         username: uname,
         subscription: subJson
       }], { onConflict: 'endpoint' });
+      if (error) {
+        console.error('Saving push subscription failed:', error);
+        setPushStatus('Subscribed, but saving failed: ' + error.message + ' (run the SQL in the setup guide)', false);
+        if (interactive) alert('Could not save your push subscription: ' + error.message);
+        return;
+      }
     }
 
-    if (statusEl) statusEl.innerText = `Active for ${uname || 'this device'}`;
-    if (btnEl) {
-      btnEl.innerText = 'Enabled ✓';
-      btnEl.style.background = '#34C759';
+    setPushStatus(`Active for ${uname}`, true);
+    if (interactive) {
+      alert('Background notifications enabled!');
+      try { await reg.showNotification('a-REA', { body: 'Notifications are on 🎉', icon: 'icons/icon-192.png', tag: 'welcome' }); } catch (e) {}
     }
-    if (interactive) alert('Background push notifications enabled for Chrome & Safari!');
   } catch (err) {
     console.error('Push subscribe error:', err);
-    if (statusEl) statusEl.innerText = 'Error: ' + err.message;
+    setPushStatus('Error: ' + err.message, false);
     if (interactive) alert('Could not enable push: ' + err.message);
   }
+}
+
+// Re-tag this device's subscription with whoever is logged in now (called on login/logout)
+async function refreshPushIdentity() {
+  if (!('serviceWorker' in navigator) || !('Notification' in window)) return;
+  if (Notification.permission !== 'granted') return;
+  await enableWebPush(false);
 }
 
 // ═══════════════════════════════════════════════
@@ -1104,69 +1167,169 @@ async function uploadPfpFile(input) {
   }
 }
 
+// ═══════════════════════════════════════════════
+//  IN-APP NOTIFICATIONS: mentions, replies, reactions, new messages, news
+// ═══════════════════════════════════════════════
 function showNotificationToast(title, msg) {
   document.getElementById('toastTitle').innerText = title;
   document.getElementById('toastMsg').innerText = msg;
   const t = document.getElementById('notificationToast');
   t.classList.add('show');
-  setTimeout(() => { t.classList.remove('show'); }, 6000);
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { t.classList.remove('show'); }, 6000);
 }
 
 function closeNotificationToast() {
   document.getElementById('notificationToast').classList.remove('show');
 }
 
+function escapeRegExp(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+// Always shows the in-app toast; also a system notification via the service worker
+// (new Notification() does not work on iOS or Android). Same `tag` as the server push => no duplicates.
+async function notifyUser(title, body, tag, url) {
+  showNotificationToast(title, body);
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const reg = await registerServiceWorker();
+    if (reg) {
+      await reg.showNotification(title, {
+        body,
+        icon: 'icons/icon-192.png',
+        badge: 'icons/apple-touch-icon-iphone-60x60.png',
+        tag: tag || undefined,
+        renotify: false,
+        vibrate: [150, 75, 150],
+        data: { url: url || './index.html' }
+      });
+    }
+  } catch (e) { console.warn('showNotification failed', e); }
+}
+
+function textMentionsMe(text) {
+  const myName = (window.authName || '').trim().toLowerCase();
+  const lowerText = (text || '').toLowerCase();
+  if (/(^|\s)@all\b/.test(lowerText)) return 'all';
+  if (myName) {
+    const emailRegex = new RegExp(`@${escapeRegExp(myName)}@(gmail|yahoo|hotmail|outlook|icloud|aol|proton)\\.`, 'i');
+    const mentionRegex = new RegExp(`(^|\\s)@${escapeRegExp(myName)}(?![a-z0-9_-])`, 'i');
+    if (!emailRegex.test(lowerText) && mentionRegex.test(lowerText)) return 'me';
+  }
+  return null;
+}
+
+function plainSnippet(text, n = 80) {
+  const t = String(text || '')
+    .split('--- Edit History ---')[0]
+    .replace(/^>.*$/gm, '')
+    .replace(/\[giphy:[^\]]*\]/gi, '[GIF]')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[*~`#<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return t.length > n ? t.slice(0, n) + '…' : t;
+}
+
+function wantsAllMessages() { return localStorage.getItem('aREA_notifyAll') === '1'; }
+function toggleNotifyAll(on) { localStorage.setItem('aREA_notifyAll', on ? '1' : '0'); }
+
+// Kept for backwards compatibility
 function checkMentions(text, sourceTitle, authorName) {
   const myName = (window.authName || '').trim().toLowerCase();
-  
   if (myName && authorName && authorName.trim().toLowerCase() === myName) return;
-
-  const lowerText = text.toLowerCase();
-  let isMentioned = false;
-
-  if (lowerText.includes('@all')) {
-    isMentioned = true;
-  }
-
-  if (myName) {
-    const emailRegex = new RegExp(`@${myName}\\b@(gmail|yahoo|hotmail|outlook|icloud|aol|proton)\\.`, 'i');
-    const mentionRegex = new RegExp(`(^|\\s)@${myName}\\b`, 'i');
-    if (!emailRegex.test(lowerText) && mentionRegex.test(lowerText)) {
-      isMentioned = true;
-    }
-  }
-
-  if (isMentioned) {
-    showNotificationToast("New Mention!", `You were mentioned in ${sourceTitle}`);
-    if (window.Notification && Notification.permission === 'granted') {
-      new Notification("New Mention in a-REA!", { body: `You were mentioned in ${sourceTitle}` });
-    }
-  }
+  if (textMentionsMe(text)) notifyUser('New Mention!', `You were mentioned in ${sourceTitle}`, 'mention-' + Date.now());
 }
+
+let _pollState = { comments: null, news: null, busy: false };
 
 async function pollForNewActivity() {
-  if (!sb) return;
+  if (!sb || _pollState.busy) return;
+  _pollState.busy = true;
   try {
-    const { data: comments } = await sb.from(COMMENTS_TABLE).select('*').order('created_at', { ascending: false }).limit(1);
-    if (comments && comments.length > 0) {
-      const latest = comments[0];
-      if (lastPolledCommentId && String(latest.id) !== lastPolledCommentId) {
-        checkMentions(latest.text || '', `message by ${capitalizeAccountName(latest.name || 'Someone')}`, latest.name);
+    const myName = (window.authName || '').trim().toLowerCase();
+
+    // ── Community comments ──
+    const { data: comments, error: cErr } = await sb.from(COMMENTS_TABLE)
+      .select('*').order('created_at', { ascending: false }).limit(60);
+    if (!cErr && comments) {
+      const prev = _pollState.comments;
+      const next = {};
+      comments.forEach(c => {
+        const r = parseReactions(c);
+        const users = {};
+        Object.keys(r).forEach(e => { users[e] = Array.isArray(r[e]) ? r[e].slice() : []; });
+        next[String(c.id)] = { reactions: users, name: (c.name || '').trim().toLowerCase() };
+      });
+
+      if (prev) {
+        comments.slice().reverse().forEach(c => {
+          const id = String(c.id);
+          const author = capitalizeAccountName(c.name || 'Someone');
+          const isMine = myName && author.toLowerCase() === myName;
+          const body = c.text || '';
+
+          if (!prev[id]) {
+            // New message
+            if (isMine) return;
+            const replyRe = myName ? new RegExp(`^>\\s*\\*\\*Replying to @${escapeRegExp(myName)}:`, 'i') : null;
+            const mention = textMentionsMe(body.replace(/^>.*$/gm, ''));
+            if (replyRe && replyRe.test(body.trim())) {
+              notifyUser(`${author} replied to you`, plainSnippet(body), 'comment-' + id);
+            } else if (mention) {
+              notifyUser(mention === 'all' ? `${author} mentioned @all` : `${author} mentioned you`, plainSnippet(body), 'comment-' + id);
+            } else if (wantsAllMessages()) {
+              notifyUser(`New message from ${author}`, plainSnippet(body), 'comment-' + id);
+            }
+          } else if (isMine) {
+            // Someone reacted to MY message
+            const before = prev[id].reactions || {};
+            const now = next[id].reactions || {};
+            Object.keys(now).forEach(emoji => {
+              const added = (now[emoji] || []).filter(u => u && u !== myName && !(before[emoji] || []).includes(u));
+              if (added.length) {
+                notifyUser(`${capitalizeAccountName(added[0])} reacted ${emoji}`, `to your message: "${plainSnippet(body, 50)}"`, `react-${id}-${emoji}-${added[0]}`);
+              }
+            });
+          }
+        });
       }
-      lastPolledCommentId = String(latest.id);
+      _pollState.comments = next;
+      if (comments[0]) lastPolledCommentId = String(comments[0].id);
     }
 
-    const { data: news } = await sb.from('news').select('*').order('created_at', { ascending: false }).limit(1);
-    if (news && news.length > 0) {
-      const latestNews = news[0];
-      if (lastPolledNewsId && String(latestNews.id) !== lastPolledNewsId) {
-        checkMentions(latestNews.body || '', `news article: "${latestNews.title}"`, 'Admin');
+    // ── News ──
+    const { data: news, error: nErr } = await sb.from('news')
+      .select('*').order('created_at', { ascending: false }).limit(10);
+    if (!nErr && news) {
+      const seen = _pollState.news;
+      const ids = new Set(news.map(n => String(n.id)));
+      if (seen) {
+        news.slice().reverse().forEach(n => {
+          if (seen.has(String(n.id))) return;
+          const mention = textMentionsMe(n.body || '');
+          if (mention) {
+            notifyUser(mention === 'all' ? 'You were mentioned in the news (@all)' : 'You were mentioned in the news', n.title, 'news-' + n.id, './index.html#news');
+          } else {
+            notifyUser('📰 New news', n.title, 'news-' + n.id, './index.html#news');
+          }
+          loadNews();
+        });
       }
-      lastPolledNewsId = String(latestNews.id);
+      _pollState.news = ids;
+      if (news[0]) lastPolledNewsId = String(news[0].id);
     }
-  } catch (e) {}
+  } catch (e) {
+    console.warn('poll failed', e);
+  } finally {
+    _pollState.busy = false;
+  }
 }
-setInterval(pollForNewActivity, 10000);
+// Reset baseline when identity changes so we don't fire a flood of old notifications
+function resetPollBaseline() { _pollState = { comments: null, news: null, busy: false }; pollForNewActivity(); }
+setInterval(pollForNewActivity, 8000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pollForNewActivity(); });
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => { if (e.data && e.data.type === 'resubscribe') enableWebPush(false); });
+setTimeout(pollForNewActivity, 1500);
 
 // ═══════════════════════════════════════════════
 //  MARKDOWN EDITOR TOOLBAR & ROBUST PARSER
@@ -1391,6 +1554,8 @@ async function applySession(session) {
   if (window.authName) await syncUserProfile();
   await loadComments();
   await loadNews();
+  refreshPushIdentity();
+  resetPollBaseline();
 }
 
 window.doLogin = async function() {
@@ -2770,6 +2935,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   registerServiceWorker().then(() => {
     enableWebPush(false);
+    const na = document.getElementById('notifyAllToggle'); if (na) na.checked = wantsAllMessages();
   });
 
   setTimeout(async () => {
